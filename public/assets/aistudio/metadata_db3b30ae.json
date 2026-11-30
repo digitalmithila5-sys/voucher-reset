@@ -1,0 +1,6 @@
+{
+  "name": "MikroTik Voucher Console",
+  "description": "Manage MikroTik Hotspot routers, inspect voucher sessions, and reset MAC bindings, cookies, and usage counters via the RouterOS API.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
