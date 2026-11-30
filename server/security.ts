@@ -1,16 +1,20 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import net from 'node:net';
-import path from 'node:path';
 import type { NextFunction, Request, Response } from 'express';
 import type { RouterProtocol } from '../src/types/console.ts';
 import { getCustomerById, isCustomerExpired } from './customerStore.ts';
+import {
+  getSessionSigningKey,
+  getState,
+  insertStateIfAbsent,
+  isTokenRevoked,
+  revokeToken,
+  setState,
+} from './persistence.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const ADMIN_AUTH_FILE = path.resolve(DATA_DIR, 'admin-auth.json');
+const ADMIN_AUTH_STATE = 'admin_auth';
 
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
-const SESSION_SIGNING_KEY = crypto.randomBytes(32);
 
 interface StoredAdminHash {
   salt: string;
@@ -18,8 +22,6 @@ interface StoredAdminHash {
   createdAt: string;
   tokenValidAfter?: number;
 }
-
-let cachedTokenValidAfter: number | null = null;
 
 interface LoginAttemptState {
   failures: number;
@@ -32,52 +34,36 @@ const MAX_FAILED_ATTEMPTS = 8;
 const ATTEMPT_WINDOW_MS = 5 * 60 * 1000;
 const LOCKOUT_MS = 5 * 60 * 1000;
 
-function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  }
-}
-
 export function getEnvPasscode(): string {
   return (process.env.ADMIN_PASSCODE ?? '').trim();
 }
 
 export function readStoredAdminHash(): StoredAdminHash | null {
-  if (!fs.existsSync(ADMIN_AUTH_FILE)) {
+  const parsed = getState<Partial<StoredAdminHash>>(ADMIN_AUTH_STATE);
+  if (!parsed || typeof parsed !== 'object') {
     return null;
   }
-  try {
-    const raw = fs.readFileSync(ADMIN_AUTH_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<StoredAdminHash>;
-    if (
-      typeof parsed.salt === 'string' &&
-      typeof parsed.hash === 'string' &&
-      parsed.salt.length >= 16 &&
-      parsed.hash.length >= 64
-    ) {
-      return {
-        salt: parsed.salt,
-        hash: parsed.hash,
-        createdAt:
-          typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
-        ...(typeof parsed.tokenValidAfter === 'number'
-          ? { tokenValidAfter: parsed.tokenValidAfter }
-          : {}),
-      };
-    }
-    return null;
-  } catch {
-    return null;
+  if (
+    typeof parsed.salt === 'string' &&
+    typeof parsed.hash === 'string' &&
+    parsed.salt.length >= 16 &&
+    parsed.hash.length >= 64
+  ) {
+    return {
+      salt: parsed.salt,
+      hash: parsed.hash,
+      createdAt:
+        typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
+      ...(typeof parsed.tokenValidAfter === 'number'
+        ? { tokenValidAfter: parsed.tokenValidAfter }
+        : {}),
+    };
   }
+  return null;
 }
 
 function getAdminTokenValidAfter(): number {
-  if (cachedTokenValidAfter !== null) {
-    return cachedTokenValidAfter;
-  }
-  const stored = readStoredAdminHash();
-  cachedTokenValidAfter = stored?.tokenValidAfter ?? 0;
-  return cachedTokenValidAfter;
+  return readStoredAdminHash()?.tokenValidAfter ?? 0;
 }
 
 export function isSetupRequired(): boolean {
@@ -87,11 +73,10 @@ export function isSetupRequired(): boolean {
   return readStoredAdminHash() === null;
 }
 
-export function claimFirstRunPasscode(passcode: string): void {
+export async function claimFirstRunPasscode(passcode: string): Promise<void> {
   if (getEnvPasscode().length > 0) {
     throw new Error('ADMIN_PASSCODE is already configured in environment variables.');
   }
-  ensureDataDir();
   const salt = crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(passcode, salt, 64).toString('hex');
   const payload: StoredAdminHash = {
@@ -99,18 +84,10 @@ export function claimFirstRunPasscode(passcode: string): void {
     hash,
     createdAt: new Date().toISOString(),
   };
-  try {
-    fs.writeFileSync(ADMIN_AUTH_FILE, JSON.stringify(payload, null, 2), {
-      encoding: 'utf8',
-      mode: 0o600,
-      flag: 'wx',
-    });
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (code === 'EEXIST') {
-      throw new Error('Admin passcode has already been claimed.');
-    }
-    throw err;
+  // Atomic: only the first request to claim the passcode succeeds.
+  const created = await insertStateIfAbsent(ADMIN_AUTH_STATE, payload);
+  if (!created) {
+    throw new Error('Admin passcode has already been claimed.');
   }
 }
 
@@ -133,10 +110,10 @@ export function verifyPasscode(candidate: string): boolean {
   return crypto.timingSafeEqual(derived, expected);
 }
 
-export function changeAdminPasscode(
+export async function changeAdminPasscode(
   currentPasscode: string,
   newPasscode: string
-): { token: string; expiresAt: string } {
+): Promise<{ token: string; expiresAt: string }> {
   if (getEnvPasscode().length > 0) {
     throw new Error(
       'Admin passcode is managed by the ADMIN_PASSCODE environment secret and cannot be changed here.'
@@ -152,7 +129,6 @@ export function changeAdminPasscode(
     throw new Error('New Admin passcode must be different from your current passcode.');
   }
 
-  ensureDataDir();
   const existing = readStoredAdminHash();
   const now = Math.max(Date.now(), getAdminTokenValidAfter() + 1);
   const salt = crypto.randomBytes(16).toString('hex');
@@ -164,17 +140,7 @@ export function changeAdminPasscode(
     tokenValidAfter: now,
   };
 
-  const tempFile = path.resolve(
-    DATA_DIR,
-    `admin-auth.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
-  );
-  fs.writeFileSync(tempFile, JSON.stringify(payload, null, 2), {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-  fs.renameSync(tempFile, ADMIN_AUTH_FILE);
-
-  cachedTokenValidAfter = now;
+  await setState(ADMIN_AUTH_STATE, payload);
   return issueAdminToken(now);
 }
 
@@ -224,12 +190,10 @@ export interface SessionTokenPayload {
   jti: string;
 }
 
-const revokedTokenIds = new Set<string>();
-
 function signTokenPayload(payload: SessionTokenPayload): { token: string; expiresAt: string } {
   const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
   const signature = crypto
-    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .createHmac('sha256', getSessionSigningKey())
     .update(encoded)
     .digest('base64url');
   return {
@@ -268,7 +232,7 @@ export function verifySessionToken(token: string): SessionTokenPayload | null {
     return null;
   }
   const expectedSig = crypto
-    .createHmac('sha256', SESSION_SIGNING_KEY)
+    .createHmac('sha256', getSessionSigningKey())
     .update(encoded)
     .digest('base64url');
   const sigBuf = Buffer.from(signature, 'utf8');
@@ -287,7 +251,7 @@ export function verifySessionToken(token: string): SessionTokenPayload | null {
     ) {
       return null;
     }
-    if (revokedTokenIds.has(payload.jti)) {
+    if (isTokenRevoked(payload.jti)) {
       return null;
     }
     if (
@@ -302,10 +266,10 @@ export function verifySessionToken(token: string): SessionTokenPayload | null {
   }
 }
 
-export function revokeSessionToken(token: string): void {
+export async function revokeSessionToken(token: string): Promise<void> {
   const verified = verifySessionToken(token);
   if (verified) {
-    revokedTokenIds.add(verified.jti);
+    await revokeToken(verified.jti, verified.exp);
   }
 }
 

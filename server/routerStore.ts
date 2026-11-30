@@ -1,11 +1,8 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type { PublicRouterConfig, RouterInput, RouterProtocol } from '../src/types/console.ts';
+import { createEncryptedListStore } from './persistence.ts';
 import { validateHost, validatePort, validateProtocol } from './security.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const ROUTER_STORE_FILE = path.resolve(DATA_DIR, 'routers.enc.json');
 const KEY_DERIVATION_SALT = 'mikrotik-voucher-console-router-store-v1';
 
 export interface StoredRouterConfig {
@@ -23,89 +20,11 @@ export interface StoredRouterConfig {
   updatedAt: string;
 }
 
-interface EncryptedEnvelope {
-  version: 1;
-  iv: string;
-  tag: string;
-  ciphertext: string;
-}
-
-let memoryRouters: StoredRouterConfig[] = [];
-let storeInitialized = false;
-
-function getStoreKey(): Buffer | null {
-  const raw = (process.env.ROUTER_STORE_KEY ?? '').trim();
-  if (!raw) {
-    return null;
-  }
-  return crypto.scryptSync(raw, KEY_DERIVATION_SALT, 32);
-}
+const store = createEncryptedListStore<StoredRouterConfig>('routers', KEY_DERIVATION_SALT);
 
 export function getPersistenceMode(): 'encrypted-file' | 'memory-only' {
-  return getStoreKey() ? 'encrypted-file' : 'memory-only';
-}
-
-function encryptRouters(routers: StoredRouterConfig[], key: Buffer): EncryptedEnvelope {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const plaintext = Buffer.from(JSON.stringify(routers), 'utf8');
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return {
-    version: 1,
-    iv: iv.toString('base64'),
-    tag: tag.toString('base64'),
-    ciphertext: ciphertext.toString('base64'),
-  };
-}
-
-function decryptRouters(envelope: EncryptedEnvelope, key: Buffer): StoredRouterConfig[] {
-  const iv = Buffer.from(envelope.iv, 'base64');
-  const tag = Buffer.from(envelope.tag, 'base64');
-  const ciphertext = Buffer.from(envelope.ciphertext, 'base64');
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(tag);
-  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-  const parsed = JSON.parse(plaintext);
-  if (!Array.isArray(parsed)) {
-    throw new Error('Corrupt router store payload.');
-  }
-  return parsed as StoredRouterConfig[];
-}
-
-function initStore(): void {
-  if (storeInitialized) {
-    return;
-  }
-  storeInitialized = true;
-  const key = getStoreKey();
-  if (!key || !fs.existsSync(ROUTER_STORE_FILE)) {
-    return;
-  }
-  try {
-    const raw = fs.readFileSync(ROUTER_STORE_FILE, 'utf8');
-    const envelope = JSON.parse(raw) as EncryptedEnvelope;
-    if (envelope && envelope.version === 1) {
-      memoryRouters = decryptRouters(envelope, key);
-    }
-  } catch (err) {
-    console.error('Failed to decrypt router store; check ROUTER_STORE_KEY.', (err as Error).message);
-  }
-}
-
-function saveStore(): void {
-  const key = getStoreKey();
-  if (!key) {
-    return;
-  }
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  }
-  const envelope = encryptRouters(memoryRouters, key);
-  fs.writeFileSync(ROUTER_STORE_FILE, JSON.stringify(envelope, null, 2), {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
+  // Routers are always stored encrypted in Netlify Database.
+  return 'encrypted-file';
 }
 
 export function toPublicRouter(router: StoredRouterConfig): PublicRouterConfig {
@@ -125,13 +44,11 @@ export function toPublicRouter(router: StoredRouterConfig): PublicRouterConfig {
 }
 
 export function listPublicRouters(): PublicRouterConfig[] {
-  initStore();
-  return memoryRouters.map(toPublicRouter);
+  return store.read().map(toPublicRouter);
 }
 
 export function getRouterById(id: string): StoredRouterConfig | undefined {
-  initStore();
-  return memoryRouters.find((r) => r.id === id);
+  return store.read().find((r) => r.id === id);
 }
 
 export function sanitizeRouterInput(input: RouterInput, existing?: StoredRouterConfig): Omit<StoredRouterConfig, 'id' | 'createdAt' | 'updatedAt'> {
@@ -150,11 +67,6 @@ export function sanitizeRouterInput(input: RouterInput, existing?: StoredRouterC
 
   const incomingPassword = typeof input.password === 'string' ? input.password : '';
   const password = incomingPassword.length > 0 ? incomingPassword : existing?.password ?? '';
-  if (!existing && password.length === 0) {
-    // Allow empty password only if explicitly provided? MikroTik API users usually have passwords,
-    // wait: some lab routers have blank admin password, so only require string (allow empty if intended? Better to allow empty string if user explicitly submits, or require non-empty for safety? Let's allow empty string on create only if explicitly passed as '', wait—requiring at least 0 chars when password property is provided is flexible for lab routers, while keeping existing password on edit if omitted/blank).
-  }
-
   const tlsInsecure = Boolean(input.tlsInsecure);
   const hotspotServer = typeof input.hotspotServer === 'string' ? input.hotspotServer.trim().slice(0, 64) : '';
 
@@ -171,8 +83,7 @@ export function sanitizeRouterInput(input: RouterInput, existing?: StoredRouterC
   };
 }
 
-export function createRouter(input: RouterInput): PublicRouterConfig {
-  initStore();
+export async function createRouter(input: RouterInput): Promise<PublicRouterConfig> {
   const sanitized = sanitizeRouterInput(input);
   const now = new Date().toISOString();
   const router: StoredRouterConfig = {
@@ -181,36 +92,35 @@ export function createRouter(input: RouterInput): PublicRouterConfig {
     createdAt: now,
     updatedAt: now,
   };
-  memoryRouters.push(router);
-  saveStore();
+  await store.write([...store.read(), router]);
   return toPublicRouter(router);
 }
 
-export function updateRouter(id: string, input: RouterInput): PublicRouterConfig {
-  initStore();
-  const index = memoryRouters.findIndex((r) => r.id === id);
+export async function updateRouter(id: string, input: RouterInput): Promise<PublicRouterConfig> {
+  const routers = store.read();
+  const index = routers.findIndex((r) => r.id === id);
   if (index === -1) {
     throw new Error('Router not found.');
   }
-  const existing = memoryRouters[index];
+  const existing = routers[index];
   const sanitized = sanitizeRouterInput(input, existing);
   const updated: StoredRouterConfig = {
     ...existing,
     ...sanitized,
     updatedAt: new Date().toISOString(),
   };
-  memoryRouters[index] = updated;
-  saveStore();
+  const next = [...routers];
+  next[index] = updated;
+  await store.write(next);
   return toPublicRouter(updated);
 }
 
-export function deleteRouter(id: string): boolean {
-  initStore();
-  const before = memoryRouters.length;
-  memoryRouters = memoryRouters.filter((r) => r.id !== id);
-  if (memoryRouters.length === before) {
+export async function deleteRouter(id: string): Promise<boolean> {
+  const routers = store.read();
+  const next = routers.filter((r) => r.id !== id);
+  if (next.length === routers.length) {
     return false;
   }
-  saveStore();
+  await store.write(next);
   return true;
 }
