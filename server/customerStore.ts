@@ -1,14 +1,11 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
 import type {
   CustomerExpiryPreset,
   CustomerInput,
   PublicCustomerAccount,
 } from '../src/types/console.ts';
+import { createEncryptedListStore } from './persistence.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const CUSTOMER_STORE_FILE = path.resolve(DATA_DIR, 'customers.enc.json');
 const KEY_DERIVATION_SALT = 'mikrotik-voucher-console-customer-store-v1';
 
 export interface StoredCustomerAccount {
@@ -26,86 +23,7 @@ export interface StoredCustomerAccount {
   updatedAt: string;
 }
 
-interface EncryptedEnvelope {
-  version: 1;
-  iv: string;
-  tag: string;
-  ciphertext: string;
-}
-
-let memoryCustomers: StoredCustomerAccount[] = [];
-let storeInitialized = false;
-
-function getStoreKey(): Buffer | null {
-  const raw = (process.env.ROUTER_STORE_KEY ?? '').trim();
-  if (!raw) {
-    return null;
-  }
-  return crypto.scryptSync(raw, KEY_DERIVATION_SALT, 32);
-}
-
-function encryptCustomers(customers: StoredCustomerAccount[], key: Buffer): EncryptedEnvelope {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-  const plaintext = Buffer.from(JSON.stringify(customers), 'utf8');
-  const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  return {
-    version: 1,
-    iv: iv.toString('base64'),
-    tag: tag.toString('base64'),
-    ciphertext: ciphertext.toString('base64'),
-  };
-}
-
-function decryptCustomers(envelope: EncryptedEnvelope, key: Buffer): StoredCustomerAccount[] {
-  const iv = Buffer.from(envelope.iv, 'base64');
-  const tag = Buffer.from(envelope.tag, 'base64');
-  const ciphertext = Buffer.from(envelope.ciphertext, 'base64');
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(tag);
-  const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
-  const parsed = JSON.parse(plaintext);
-  if (!Array.isArray(parsed)) {
-    throw new Error('Corrupt customer store payload.');
-  }
-  return parsed as StoredCustomerAccount[];
-}
-
-function initStore(): void {
-  if (storeInitialized) {
-    return;
-  }
-  storeInitialized = true;
-  const key = getStoreKey();
-  if (!key || !fs.existsSync(CUSTOMER_STORE_FILE)) {
-    return;
-  }
-  try {
-    const raw = fs.readFileSync(CUSTOMER_STORE_FILE, 'utf8');
-    const envelope = JSON.parse(raw) as EncryptedEnvelope;
-    if (envelope && envelope.version === 1) {
-      memoryCustomers = decryptCustomers(envelope, key);
-    }
-  } catch (err) {
-    console.error('Failed to decrypt customer store; check ROUTER_STORE_KEY.', (err as Error).message);
-  }
-}
-
-function saveStore(): void {
-  const key = getStoreKey();
-  if (!key) {
-    return;
-  }
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-  }
-  const envelope = encryptCustomers(memoryCustomers, key);
-  fs.writeFileSync(CUSTOMER_STORE_FILE, JSON.stringify(envelope, null, 2), {
-    encoding: 'utf8',
-    mode: 0o600,
-  });
-}
+const store = createEncryptedListStore<StoredCustomerAccount>('customers', KEY_DERIVATION_SALT);
 
 function hashPasscode(passcode: string): { salt: string; hash: string } {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -179,19 +97,16 @@ export function toPublicCustomer(customer: StoredCustomerAccount): PublicCustome
 }
 
 export function listPublicCustomers(): PublicCustomerAccount[] {
-  initStore();
-  return memoryCustomers.map(toPublicCustomer);
+  return store.read().map(toPublicCustomer);
 }
 
 export function getCustomerById(id: string): StoredCustomerAccount | undefined {
-  initStore();
-  return memoryCustomers.find((c) => c.id === id);
+  return store.read().find((c) => c.id === id);
 }
 
 export function getCustomerByUsername(username: string): StoredCustomerAccount | undefined {
-  initStore();
   const normalized = username.trim().toLowerCase();
-  return memoryCustomers.find((c) => c.username.toLowerCase() === normalized);
+  return store.read().find((c) => c.username.toLowerCase() === normalized);
 }
 
 function validateExpiryPreset(raw: unknown): CustomerExpiryPreset {
@@ -226,11 +141,10 @@ function validateAllowedRouterIds(raw: unknown, validRouterIds: Set<string>): st
   return unique;
 }
 
-export function createCustomer(
+export async function createCustomer(
   input: CustomerInput,
   validRouterIds: Set<string>
-): PublicCustomerAccount {
-  initStore();
+): Promise<PublicCustomerAccount> {
   const displayName = typeof input.displayName === 'string' ? input.displayName.trim() : '';
   if (!displayName || displayName.length > 80) {
     throw new Error('Customer name must be between 1 and 80 characters.');
@@ -270,22 +184,21 @@ export function createCustomer(
     updatedAt: now,
   };
 
-  memoryCustomers.push(created);
-  saveStore();
+  await store.write([...store.read(), created]);
   return toPublicCustomer(created);
 }
 
-export function updateCustomer(
+export async function updateCustomer(
   id: string,
   input: CustomerInput,
   validRouterIds: Set<string>
-): PublicCustomerAccount {
-  initStore();
-  const index = memoryCustomers.findIndex((c) => c.id === id);
+): Promise<PublicCustomerAccount> {
+  const customers = store.read();
+  const index = customers.findIndex((c) => c.id === id);
   if (index === -1) {
     throw new Error('Customer not found.');
   }
-  const existing = memoryCustomers[index];
+  const existing = customers[index];
 
   const displayName = typeof input.displayName === 'string' ? input.displayName.trim() : '';
   if (!displayName || displayName.length > 80) {
@@ -340,21 +253,22 @@ export function updateCustomer(
     updatedAt: new Date().toISOString(),
   };
 
-  memoryCustomers[index] = updated;
-  saveStore();
+  const next = [...customers];
+  next[index] = updated;
+  await store.write(next);
   return toPublicCustomer(updated);
 }
 
-export function renewCustomerExpiry(
+export async function renewCustomerExpiry(
   id: string,
   preset: '1_month' | '1_year'
-): PublicCustomerAccount {
-  initStore();
-  const index = memoryCustomers.findIndex((c) => c.id === id);
+): Promise<PublicCustomerAccount> {
+  const customers = store.read();
+  const index = customers.findIndex((c) => c.id === id);
   if (index === -1) {
     throw new Error('Customer not found.');
   }
-  const existing = memoryCustomers[index];
+  const existing = customers[index];
   const now = new Date();
   const currentExp = existing.expiresAt ? new Date(existing.expiresAt) : null;
   const base = currentExp && currentExp.getTime() > now.getTime() ? currentExp : now;
@@ -367,15 +281,15 @@ export function renewCustomerExpiry(
     disabled: false,
     updatedAt: new Date().toISOString(),
   };
-  memoryCustomers[index] = updated;
-  saveStore();
+  const next = [...customers];
+  next[index] = updated;
+  await store.write(next);
   return toPublicCustomer(updated);
 }
 
-export function removeRouterFromAllCustomers(routerId: string): void {
-  initStore();
+export async function removeRouterFromAllCustomers(routerId: string): Promise<void> {
   let changed = false;
-  memoryCustomers = memoryCustomers.map((c) => {
+  const next = store.read().map((c) => {
     if (!c.allowedRouterIds.includes(routerId)) {
       return c;
     }
@@ -387,17 +301,16 @@ export function removeRouterFromAllCustomers(routerId: string): void {
     };
   });
   if (changed) {
-    saveStore();
+    await store.write(next);
   }
 }
 
-export function deleteCustomer(id: string): boolean {
-  initStore();
-  const before = memoryCustomers.length;
-  memoryCustomers = memoryCustomers.filter((c) => c.id !== id);
-  if (memoryCustomers.length === before) {
+export async function deleteCustomer(id: string): Promise<boolean> {
+  const customers = store.read();
+  const next = customers.filter((c) => c.id !== id);
+  if (next.length === customers.length) {
     return false;
   }
-  saveStore();
+  await store.write(next);
   return true;
 }
